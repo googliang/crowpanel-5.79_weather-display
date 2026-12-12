@@ -3,9 +3,10 @@
  * using the Elecrow CrowPanel ESP32 E-Paper HMI 5.79-inch Display.
  *
  * Two display modes (toggled by pressing the side button):
- *   - HOURLY : current conditions + 4 forecasts at +3 h, +6 h, +9 h, +12 h
+ *   - HOURLY : current conditions + 4 forecasts at 3-hour steps
  *              (wakes at the top of each hour)
- *   - DAILY  : 5-day forecast (today + 4 following days)
+ *   - DAILY  : 5-day forecast (today + 4 following days) with high/low
+ *              temperatures, rain probability and sunrise/sunset
  *              (wakes every INTERVAL_IN_MINUTES minutes)
  *
  * The weather forecast data is obtained using the OpenWeatherMap API.
@@ -51,7 +52,7 @@ const int SIDE_BUTTON_PIN = 2;  // Adjust to the actual GPIO on your board
 const bool TEST_MODE = false;      // Test mode (uses test data instead of the API when set to true)
 
 // Display Settings
-const size_t FORECAST_COUNT = 5;   // Number of forecast periods to display
+const int FORECAST_COUNT = 5;      // Number of forecast periods to display
 
 // E-Paper Settings
 const int EPD_BUFFER_SIZE = 27200; // Size of E-Paper display buffer
@@ -77,13 +78,16 @@ enum WeatherIconNumber {
 /**
  * Forecast information structure
  * Stores weather forecast data for a specific time period.
- * The `label` field holds "HH:MM" in hourly mode and a weekday name in daily mode.
+ * The `label` field holds "H:MM" in hourly mode and "Mon 12/15" in daily mode.
  */
 struct ForecastInfo {
-  String label;       // Time (HH:MM) in hourly mode, weekday name in daily mode
-  int iconNumber;     // Weather icon number
-  float temperature;  // Temperature (C or F depending on TEMPERATURE_UNIT)
-  float pop;          // Probability of precipitation (%)
+  String label;           // "HH:MM" in hourly mode, "Mon 12/15" in daily mode
+  int iconNumber;         // Weather icon number
+  float temperature;      // Temperature (C or F depending on TEMPERATURE_UNIT)
+  float temperatureMin;   // Daily minimum temperature (daily mode only)
+  float pop;              // Probability of precipitation (0.0 - 1.0)
+  String sunrise;         // "HH:MM" local time (daily mode only)
+  String sunset;          // "HH:MM" local time (daily mode only)
 };
 
 //=============================================================================
@@ -149,18 +153,19 @@ uint64_t microsecondsUntilNextHour() {
     return 3600ULL * 1000000ULL;
   }
 
-  // Reconstruct a time_t from the UTC struct, add offset, decompose again
-  time_t utcNow = mktime(&utcTm);
-  time_t localNow = utcNow + (time_t)(TIMEZONE_OFFSET * 3600);
-  struct tm *lt = gmtime(&localNow);
+  // Convert UTC time-of-day to local time-of-day (no mktime needed, so this
+  // also works when the TZ environment is not set).
+  int64_t localSeconds = (int64_t)utcTm.tm_hour * 3600 +
+                         utcTm.tm_min * 60 + utcTm.tm_sec +
+                         (int64_t)TIMEZONE_OFFSET * 3600;
+  localSeconds %= 24 * 3600;
+  if (localSeconds < 0) localSeconds += 24 * 3600;
 
-  int secsElapsed = lt->tm_min * 60 + lt->tm_sec;
-  int secsUntilHour = 3600 - secsElapsed;
+  int secsUntilHour = 3600 - (int)(localSeconds % 3600);
   if (secsUntilHour <= 0) secsUntilHour = 3600;
 
-  Serial.print("Local time: ");
-  Serial.print(lt->tm_hour); Serial.print(":"); Serial.println(lt->tm_min);
-  Serial.print("Seconds until next hour: "); Serial.println(secsUntilHour);
+  Serial.print("Seconds until next hour: ");
+  Serial.println(secsUntilHour);
   return (uint64_t)secsUntilHour * 1000000ULL;
 }
 
@@ -184,22 +189,31 @@ void enterDeepSleep(bool wakeup) {
 
   delay(4000);
 
+  // EXT0 wakeup is level-triggered: if the button is still held down the
+  // board would immediately wake up again. Wait (briefly) for the release.
+  const unsigned long buttonReleaseTimeoutMs = 10000;
+  unsigned long waitStart = millis();
+  while (digitalRead(SIDE_BUTTON_PIN) == LOW &&
+         millis() - waitStart < buttonReleaseTimeoutMs) {
+    delay(50);
+  }
+
   // Always enable wakeup on the side button (falling edge = button press)
   esp_sleep_enable_ext0_wakeup((gpio_num_t)SIDE_BUTTON_PIN, 0);
 
   if (wakeup) {
     uint64_t sleepUs;
-//    if (currentMode == MODE_HOURLY) {
+    if (currentMode == MODE_HOURLY) {
       sleepUs = microsecondsUntilNextHour();
       Serial.print("Hourly mode: sleeping for ");
       Serial.print((unsigned long)(sleepUs / 1000000ULL));
       Serial.println(" seconds until next hour.");
-//    } else {
-//      sleepUs = INTERVAL_IN_MINUTES * 60UL * 1000UL * 1000ULL;
-//      Serial.print("Daily mode: sleeping for ");
-//      Serial.print(INTERVAL_IN_MINUTES);
-//      Serial.println(" minutes.");
-//    }
+    } else {
+      sleepUs = (uint64_t)INTERVAL_IN_MINUTES * 60ULL * 1000000ULL;
+      Serial.print("Daily mode: sleeping for ");
+      Serial.print(INTERVAL_IN_MINUTES);
+      Serial.println(" minutes.");
+    }
     esp_sleep_enable_timer_wakeup(sleepUs);
   }
 
@@ -210,22 +224,151 @@ void enterDeepSleep(bool wakeup) {
 // Display Functions
 //=============================================================================
 
+// Display geometry
+const int COLUMN_WIDTH = 158;        // Hourly view: width of one forecast column
+const int HOURLY_ICON_SIZE = 128;    // Hourly view: weather icon size
+const int DAILY_ROW_HEIGHT = 54;     // Daily view: height of one day row
+const int DAILY_ICON_SIZE = 48;      // Daily view: weather icon size
+const int TEMP_FONT_SIZE = 36;       // Font size used for temperatures
+
+/**
+ * Draws a temperature as "<value>°<unit>" and returns the drawn width.
+ * The degree symbol is not part of the bitmap fonts, so it is drawn as
+ * two small circles between the value and the unit letter.
+ *
+ * @param x          Left x coordinate
+ * @param y          Top y coordinate
+ * @param temperature Temperature value
+ * @param fontSize   Bitmap font size (e.g. 24, 36, 44)
+ * @return Width of the drawn text in pixels
+ */
+int drawTemperature(int x, int y, float temperature, int fontSize) {
+  char value[8];
+  snprintf(value, sizeof(value), "%d", (int)round(temperature));
+
+  int advance  = fontSize / 2;
+  int valueWidth = (int)strlen(value) * advance;
+
+  EPD_ShowString(x, y, value, fontSize, BLACK);
+
+  int circleX = x + valueWidth + 5;
+  int circleY = y + fontSize / 3;
+  EPD_DrawCircle(circleX, circleY, 2, BLACK, false);
+  EPD_DrawCircle(circleX, circleY, 3, BLACK, false);
+
+  EPD_ShowString(circleX + 8, y, TEMPERATURE_UNIT == 0 ? "C" : "F", fontSize, BLACK);
+
+  return valueWidth + 8 + advance;
+}
+
+/**
+ * Draws a temperature centered inside a column of the hourly view.
+ */
+void drawTemperatureCentered(int columnX, int columnWidth, int y, float temperature) {
+  char value[8];
+  snprintf(value, sizeof(value), "%d", (int)round(temperature));
+
+  int advance = TEMP_FONT_SIZE / 2;
+  int groupWidth = (int)strlen(value) * advance + 8 + advance;
+  int x = columnX + (columnWidth - groupWidth) / 2;
+
+  drawTemperature(x, y, temperature, TEMP_FONT_SIZE);
+}
+
+/**
+ * Renders the hourly view: five columns with time, icon, temperature and
+ * probability of precipitation.  The first column shows current conditions.
+ */
+void displayHourlyForecast() {
+  char buffer[16];
+
+  for (int i = 0; i < FORECAST_COUNT; i++) {
+    if (forecasts[i].label.length() == 0) continue;
+
+    int baseX = COLUMN_WIDTH * i;
+
+    // Time label, centered at the top of the column
+    snprintf(buffer, sizeof(buffer), "%s", forecasts[i].label.c_str());
+    int labelWidth = (int)strlen(buffer) * (44 / 2);
+    EPD_ShowString(baseX + (COLUMN_WIDTH - labelWidth) / 2, 18, buffer, 44, BLACK);
+
+    // Weather icon, centered in the column
+    EPD_ShowPicture(baseX + (COLUMN_WIDTH - HOURLY_ICON_SIZE) / 2, 60,
+                    HOURLY_ICON_SIZE, HOURLY_ICON_SIZE,
+                    Weather_Num[forecasts[i].iconNumber], WHITE);
+
+    // Temperature
+    drawTemperatureCentered(baseX, COLUMN_WIDTH, 190, forecasts[i].temperature);
+
+    // Probability of precipitation (not provided for current conditions)
+    if (i > 0) {
+      snprintf(buffer, sizeof(buffer), "%d%%", (int)round(100 * forecasts[i].pop));
+      int popWidth = (int)strlen(buffer) * (TEMP_FONT_SIZE / 2);
+      EPD_ShowString(baseX + (COLUMN_WIDTH - popWidth) / 2, 225, buffer,
+                     TEMP_FONT_SIZE, BLACK);
+    }
+  }
+
+  // Column separators
+  for (int i = 1; i < FORECAST_COUNT; i++) {
+    EPD_DrawLine(2 + COLUMN_WIDTH * i, 0, 2 + COLUMN_WIDTH * i, EPD_H - 1, BLACK);
+  }
+}
+
+/**
+ * Renders the daily view: one row per day with weekday/date, icon,
+ * high/low temperature, rain probability and sunrise/sunset times.
+ */
+void displayDailyForecast() {
+  char buffer[24];
+
+  for (int i = 0; i < FORECAST_COUNT; i++) {
+    int y = i * DAILY_ROW_HEIGHT + 1;
+
+    // Row separator
+    if (i > 0) {
+      // 8 px margin on both sides (visible width is 792 px, not EPD_W)
+      EPD_DrawLine(8, i * DAILY_ROW_HEIGHT, 783, i * DAILY_ROW_HEIGHT, BLACK);
+    }
+
+    if (forecasts[i].label.length() == 0) continue;
+
+    // Weekday and date, e.g. "Mon 12/15"
+    EPD_ShowString(14, y + 2, forecasts[i].label.c_str(), 36, BLACK);
+
+    // Weather icon
+    EPD_ShowPictureScaled(190, y + 3, DAILY_ICON_SIZE, DAILY_ICON_SIZE,
+                          Weather_Num[forecasts[i].iconNumber], 128, 128, WHITE);
+
+    // High / low temperature
+    snprintf(buffer, sizeof(buffer), "%d/%d", (int)round(forecasts[i].temperature),
+             (int)round(forecasts[i].temperatureMin));
+    EPD_ShowString(252, y + 2, buffer, 36, BLACK);
+
+    int tempWidth = (int)strlen(buffer) * (36 / 2);
+    int circleX = 252 + tempWidth + 5;
+    EPD_DrawCircle(circleX, y + 14, 2, BLACK, false);
+    EPD_DrawCircle(circleX, y + 14, 3, BLACK, false);
+    EPD_ShowString(circleX + 8, y + 2, TEMPERATURE_UNIT == 0 ? "C" : "F", 36, BLACK);
+
+    // Probability of precipitation
+    snprintf(buffer, sizeof(buffer), "%d%%", (int)round(100 * forecasts[i].pop));
+    EPD_ShowString(440, y + 2, buffer, 36, BLACK);
+
+    // Sunrise / sunset
+    snprintf(buffer, sizeof(buffer), "Sunrise %s", forecasts[i].sunrise.c_str());
+    EPD_ShowString(252, y + 29, buffer, 24, BLACK);
+    snprintf(buffer, sizeof(buffer), "Sunset %s", forecasts[i].sunset.c_str());
+    EPD_ShowString(480, y + 29, buffer, 24, BLACK);
+  }
+}
+
 /**
  * Displays weather forecast on the E-Paper display.
- *
- * In hourly mode the top row shows "HH:MM"; in daily mode it shows the
- * weekday name (e.g. "Mon").  A small mode label is drawn in the first
- * column so the user can see which view is active.
- *
- * Renders icon, temperature and probability of precipitation for each
- * forecast period in a column layout.
+ * Dispatches to the hourly or daily layout depending on the active mode.
  */
 void displayWeatherForecast()
 {
-  const int textBufferSize = 40;    // Size of text buffer for formatting
-  const int columnWidth = 158;      // Width of each forecast column in pixels
-  char buffer[textBufferSize];
-
   // Initialize Display
   Paint_NewImage(ImageBW, EPD_W, EPD_H, Rotation, WHITE);
   Paint_Clear(WHITE);
@@ -234,51 +377,10 @@ void displayWeatherForecast()
   EPD_Update();
   EPD_Clear_R26A6H();
 
-  // Display Each Forecast Data
-  for (int i = 0; i < FORECAST_COUNT; i++) {
-    if (forecasts[i].label.length() > 0) {
-      // Calculate x position for this column
-      int baseX = columnWidth * i;
-
-      // Display label (time or day name)
-      memset(buffer, 0, sizeof(buffer));
-      snprintf(buffer, sizeof(buffer), "%s", forecasts[i].label.c_str());
-      EPD_ShowString(26 + baseX, 18, buffer, 44, BLACK);
-
-      // Display Weather Icon
-      EPD_ShowPicture(16 + baseX, 60, 128, 128, Weather_Num[forecasts[i].iconNumber], WHITE);
-
-      // Display Temperature with appropriate unit
-      memset(buffer, 0, sizeof(buffer));
-      if (TEMPERATURE_UNIT == 0) {
-        snprintf(buffer, sizeof(buffer), "%3d C", (int)round(forecasts[i].temperature));
-      } else {
-        snprintf(buffer, sizeof(buffer), "%3d F", (int)round(forecasts[i].temperature));
-      }
-      EPD_ShowString(30 + baseX, 190, buffer, 36, BLACK);
-      EPD_DrawCircle(100 + baseX, 201, 2, BLACK, false);
-      EPD_DrawCircle(100 + baseX, 201, 3, BLACK, false);
-
-      if (i == 0) {
-        // First column: draw a small mode indicator where the pop line would be
-        char micro[64];
-        snprintf(micro, sizeof(micro), "%u", microsecondsUntilNextHour()/1000000);
-
-        EPD_ShowString(30 + baseX, 225,
-          micro, //currentMode == MODE_HOURLY ? "HOURLY" : "DAILY",
-          24, BLACK);
-      } else {
-        // Display Probability of precipitation
-        memset(buffer, 0, sizeof(buffer));
-        snprintf(buffer, sizeof(buffer), "%3d %%", (int)round(100 * forecasts[i].pop));
-        EPD_ShowString(30 + baseX, 225, buffer, 36, BLACK);
-      }
-    }
-  }
-
-  // Draw Separator Lines
-  for (int i = 1; i < FORECAST_COUNT; i++) {
-    EPD_DrawLine(2 + columnWidth * i, 0, 2 + columnWidth * i, 271, BLACK);
+  if (currentMode == MODE_HOURLY) {
+    displayHourlyForecast();
+  } else {
+    displayDailyForecast();
   }
 
   // Update Display
@@ -480,66 +582,98 @@ int getWeatherIconNum(String OpenWeatherMapIcon) {
   
   // Default is Cloudy if no match found
   Serial.println("Warning: No icon match found for " + OpenWeatherMapIcon + ", using default");
-  return ICON_THUNDERSTORM;
+  return ICON_CLOUDS;
+}
+
+/** Weekday abbreviations indexed by tm_wday (0 = Sunday). */
+const char* const WEEKDAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+/**
+ * Converts a UTC Unix timestamp to local broken-down time.
+ * The API returns UTC; TIMEZONE_OFFSET is applied manually.
+ */
+struct tm toLocalTime(long unixTime) {
+  time_t localTime = (time_t)unixTime + (time_t)TIMEZONE_OFFSET * 3600;
+  struct tm result;
+  gmtime_r(&localTime, &result);
+  return result;
+}
+
+/**
+ * Formats a UTC Unix timestamp as local "HH:MM".
+ */
+void formatClock(char* out, size_t size, long unixTime) {
+  struct tm timeinfo = toLocalTime(unixTime);
+  snprintf(out, size, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
 }
 
 /**
  * Stores hourly weather information in the forecast array.
- * The label is formatted as "HH:MM" local time.
+ * The label is formatted as "H:MM" local time.
  *
  * @param index      Index in the forecast array
  * @param unixTime   Unix timestamp (UTC)
  * @param iconCode   OpenWeatherMap icon code
  * @param temperature Temperature
- * @param pop        Probability of precipitation
+ * @param pop        Probability of precipitation (0.0 - 1.0)
  */
-void storeHourlyInfo(int index, long unixTime, String iconCode, float temperature, float pop) {
+void storeHourlyInfo(int index, long unixTime, const String& iconCode,
+                     float temperature, float pop) {
   if (index < 0 || index >= FORECAST_COUNT) {
     displayErrorMessage("Invalid forecast index");
     enterDeepSleep(true);
     return;
   }
 
-  // Convert UTC Unix Timestamp to Local Time
-  time_t localTime = unixTime + (time_t)(TIMEZONE_OFFSET * 3600);
-  struct tm *timeinfo = gmtime(&localTime);  // gmtime on pre-offset value
+  struct tm timeinfo = toLocalTime(unixTime);
 
-  char tempLabel[6];
-  strftime(tempLabel, sizeof(tempLabel), "%k:%M", timeinfo);
-  forecasts[index].label       = String(tempLabel);
-  forecasts[index].iconNumber  = getWeatherIconNum(iconCode);
-  forecasts[index].temperature = temperature;
-  forecasts[index].pop         = pop;
+  char label[8];
+  snprintf(label, sizeof(label), "%d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+  forecasts[index].label          = label;
+  forecasts[index].iconNumber     = getWeatherIconNum(iconCode);
+  forecasts[index].temperature    = temperature;
+  forecasts[index].temperatureMin = temperature;
+  forecasts[index].pop            = pop;
 }
 
 /**
  * Stores daily weather information in the forecast array.
- * The label is a three-letter weekday abbreviation (e.g. "Mon").
- * Temperature is taken from the daily midday (feels_like.day or temp.day).
+ * The label is the weekday plus date (e.g. "Mon 12/15").
  *
  * @param index      Index in the forecast array
  * @param unixTime   Unix timestamp (UTC) of the day
  * @param iconCode   OpenWeatherMap icon code
- * @param temperature Daytime temperature
- * @param pop        Probability of precipitation
+ * @param temperatureMax Daytime high temperature
+ * @param temperatureMin Night time low temperature
+ * @param pop        Probability of precipitation (0.0 - 1.0)
+ * @param sunrise    Sunrise Unix timestamp (UTC)
+ * @param sunset     Sunset Unix timestamp (UTC)
  */
-void storeDailyInfo(int index, long unixTime, String iconCode, float temperature, float pop) {
+void storeDailyInfo(int index, long unixTime, const String& iconCode,
+                    float temperatureMax, float temperatureMin, float pop,
+                    long sunrise, long sunset) {
   if (index < 0 || index >= FORECAST_COUNT) {
     displayErrorMessage("Invalid forecast index");
     enterDeepSleep(true);
     return;
   }
 
-  // Convert UTC Unix Timestamp to Local Time
-  time_t localTime = unixTime + (time_t)(TIMEZONE_OFFSET * 3600);
-  struct tm *timeinfo = gmtime(&localTime);  // gmtime on pre-offset value
+  struct tm timeinfo = toLocalTime(unixTime);
 
-  char tempLabel[5]; // "Mon\0"
-  strftime(tempLabel, sizeof(tempLabel), " %a", timeinfo);
-  forecasts[index].label       = String(tempLabel);
-  forecasts[index].iconNumber  = getWeatherIconNum(iconCode);
-  forecasts[index].temperature = temperature;
-  forecasts[index].pop         = pop;
+  char label[16];
+  snprintf(label, sizeof(label), "%s %d/%d", WEEKDAY_NAMES[timeinfo.tm_wday],
+           timeinfo.tm_mon + 1, timeinfo.tm_mday);
+  char clock[8];
+  formatClock(clock, sizeof(clock), sunrise);
+  forecasts[index].sunrise = clock;
+  formatClock(clock, sizeof(clock), sunset);
+  forecasts[index].sunset = clock;
+
+  forecasts[index].label          = label;
+  forecasts[index].iconNumber     = getWeatherIconNum(iconCode);
+  forecasts[index].temperature    = temperatureMax;
+  forecasts[index].temperatureMin = temperatureMin;
+  forecasts[index].pop            = pop;
 }
 
 /**
@@ -555,9 +689,22 @@ void printWeatherData() {
       Serial.print(forecasts[i].iconNumber);
       Serial.print(" | Temperature: ");
       Serial.print(forecasts[i].temperature);
+      if (currentMode == MODE_DAILY) {
+        Serial.print(" (min ");
+        Serial.print(forecasts[i].temperatureMin);
+        Serial.print(")");
+      }
+      Serial.print(TEMPERATURE_UNIT == 0 ? " C" : " F");
       Serial.print(" | POP: ");
-      Serial.print(forecasts[i].pop);
-      Serial.println("%");
+      Serial.print((int)round(100 * forecasts[i].pop));
+      Serial.print("%");
+      if (forecasts[i].sunrise.length() > 0) {
+        Serial.print(" | Sunrise: ");
+        Serial.print(forecasts[i].sunrise);
+        Serial.print(" | Sunset: ");
+        Serial.print(forecasts[i].sunset);
+      }
+      Serial.println();
     }
   }
 }
@@ -614,6 +761,26 @@ String fetchWeatherData(bool useTestData = TEST_MODE) {
   while (retryCount < maxRetryCount && !exitLoop) {
     responseData = httpGETRequest(url.c_str());
 
+    // Retry on server-side errors and transport (negative) errors
+    bool retryable = httpResponseCode < 0 ||
+      httpResponseCode == HTTP_CODE_INTERNAL_SERVER_ERROR ||
+      httpResponseCode == HTTP_CODE_BAD_GATEWAY ||
+      httpResponseCode == HTTP_CODE_SERVICE_UNAVAILABLE ||
+      httpResponseCode == HTTP_CODE_GATEWAY_TIMEOUT;
+    if (retryable) {
+      retryCount++;
+      Serial.print("Temporary error (");
+      Serial.print(httpResponseCode);
+      Serial.print("). Retry attempt ");
+      Serial.print(retryCount);
+      Serial.print(" of ");
+      Serial.println(maxRetryCount);
+      if (retryCount < maxRetryCount) {
+        delay(60000);
+      }
+      continue;
+    }
+
     switch (httpResponseCode) {
       case HTTP_CODE_OK:
         exitLoop = true;
@@ -638,32 +805,20 @@ String fetchWeatherData(bool useTestData = TEST_MODE) {
         displayErrorMessage("Key quota of requests for provided API to this API was exceeded.");
         enterDeepSleep(false);
         break;
-      case HTTP_CODE_INTERNAL_SERVER_ERROR:
-      case HTTP_CODE_BAD_GATEWAY:
-      case HTTP_CODE_SERVICE_UNAVAILABLE:
-      case HTTP_CODE_GATEWAY_TIMEOUT:
-      case HTTPC_ERROR_READ_TIMEOUT:
-        Serial.println("Unexpected Error.");
-        retryCount++;
-        Serial.print("Retry attempt ");
-        Serial.print(retryCount);
-        Serial.print(" of ");
-        Serial.println(maxRetryCount);
-        delay(60000);
-        break;
-      default:
+      default: {
         exitLoop = true;
-        char numchar[10];
-        std::sprintf(numchar, "Unknown Error. httpResponseCode: %d", httpResponseCode);
+        char numchar[64];
+        snprintf(numchar, sizeof(numchar), "Unknown Error. httpResponseCode: %d", httpResponseCode);
         displayErrorMessage(numchar);
         enterDeepSleep(false);
         break;
+      }
     }
   }
 
   if (!exitLoop) {
     displayErrorMessage("Failed to fetch weather forecast data after multiple attempts");
-    enterDeepSleep(false);
+    enterDeepSleep(true);   // retry at the next scheduled wakeup
     return "";
   }
 
@@ -674,8 +829,8 @@ String fetchWeatherData(bool useTestData = TEST_MODE) {
  * Analyzes hourly weather data JSON and stores it in the forecast array.
  *
  * Slot 0 = current conditions.
- * Slots 1–4 = hourly[3], hourly[6], hourly[9], hourly[12]
- * (i.e. +3 h, +6 h, +9 h, +12 h from now, starting at the next round hour).
+ * Slots 1–4 = hourly[1], hourly[4], hourly[7], hourly[10]
+ * (i.e. the next full hour and then every 3 hours).
  *
  * @param jsonData JSON string containing weather data
  * @return true if analysis was successful, false otherwise
@@ -729,7 +884,7 @@ bool analyzeHourlyWeatherData(const String& jsonData) {
  * Analyzes daily weather data JSON and stores it in the forecast array.
  *
  * Slots 0–4 = daily[0] … daily[4]  (today + next 4 days).
- * Temperature shown is the daytime high (temp.day).
+ * Temperature shown is the daytime high (temp.max) and night low (temp.min).
  *
  * @param jsonData JSON string containing weather data
  * @return true if analysis was successful, false otherwise
@@ -746,13 +901,22 @@ bool analyzeDailyWeatherData(const String& jsonData) {
     return false;
   }
 
+  if (doc["daily"].size() == 0) {
+    Serial.println("No daily forecast data in response");
+    displayErrorMessage("No daily forecast data in response");
+    return false;
+  }
+
   for (int i = 0; i < FORECAST_COUNT; i++) {
     if (i < (int)doc["daily"].size()) {
       storeDailyInfo(i,
         doc["daily"][i]["dt"],
         doc["daily"][i]["weather"][0]["icon"].as<String>(),
-        doc["daily"][i]["temp"]["day"].as<float>(),
-        doc["daily"][i]["pop"].as<float>());
+        doc["daily"][i]["temp"]["max"].as<float>(),
+        doc["daily"][i]["temp"]["min"].as<float>(),
+        doc["daily"][i]["pop"].as<float>(),
+        doc["daily"][i]["sunrise"],
+        doc["daily"][i]["sunset"]);
     } else {
       Serial.print("Warning: daily index ");
       Serial.print(i);
@@ -781,26 +945,27 @@ bool analyzeWeatherData(const String& jsonData) {
 
 /**
  * Fetches and analyzes weather forecast data
- * 
- * Retrieves current weather and hourly forecast data,
- * then stores it in the forecast array
+ *
+ * Retrieves current weather and forecast data, then stores it in the
+ * forecast array.
+ *
+ * @return true if data was fetched and analyzed successfully
  */
-void fetchAndAnalyzeWeatherData() {
+bool fetchAndAnalyzeWeatherData() {
   // Fetch weather data
   String jsonData = fetchWeatherData();
-  
+
   // Check if data was fetched successfully
   if (jsonData.isEmpty()) {
-    return;
+    displayErrorMessage("Failed to fetch weather data");
+    return false;
   }
-  
+
   // Store JSON data in global buffer for potential debugging
   jsonBuffer = jsonData;
-  
+
   // Analyze the weather data
-  if (!analyzeWeatherData(jsonData)) {
-    enterDeepSleep(true);
-  }
+  return analyzeWeatherData(jsonData);
 }
 
 /**
@@ -843,12 +1008,15 @@ void setup() {
   // has a valid clock to work with.
   if (!connectToWiFi()) {
     displayErrorMessage("WiFi Connection Error");
-    enterDeepSleep(false);
+    // Retry at the next scheduled wakeup instead of staying asleep forever.
+    enterDeepSleep(true);
     return;
   }
 
   // Fetch and Analyze Weather forecast Data (uses test JSON when TEST_MODE=true)
-  fetchAndAnalyzeWeatherData();
+  if (!fetchAndAnalyzeWeatherData()) {
+    enterDeepSleep(true);   // retry at the next scheduled wakeup
+  }
 
   // Disconnect WiFi to save power
   disconnectWiFi();

@@ -8,12 +8,17 @@
 *******************************************************************/
 void EPD_READBUSY(void)
 {
-  while (1)
+  // Wait for the busy line to go low, but do not hang forever if the
+  // panel never responds (e.g. wiring or power problem).
+  const uint32_t timeoutMs = 30000;
+  for (uint32_t waited = 0; EPD_ReadBUSY != 0; waited++)
   {
-    if (EPD_ReadBUSY == 0)
+    if (waited >= timeoutMs)
     {
-      break;
+      Serial.println("EPD_READBUSY: timeout waiting for panel");
+      return;
     }
+    delay(1);
   }
 }
 

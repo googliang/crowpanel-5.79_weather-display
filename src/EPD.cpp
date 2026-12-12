@@ -109,6 +109,11 @@ void Paint_SetPixel(uint16_t Xpoint, uint16_t Ypoint, uint16_t Color)
     default:
         return;
     }
+    // Clip pixels that fall outside the image buffer
+    if (X >= Paint.widthMemory || Y >= Paint.heightMemory)
+    {
+        return;
+    }
     Addr = X / 8 + Y * Paint.widthByte;
     Rdata = Paint.Image[Addr];
     if (Color == BLACK)
@@ -137,7 +142,6 @@ void EPD_DrawLine(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend
     int dx, dy;
     int XAddway, YAddway;
     int Esp;
-    char Dotted_Len;
     Xpoint = Xstart;
     Ypoint = Ystart;
     dx = (int)Xend - (int)Xstart >= 0 ? Xend - Xstart : Xstart - Xend;
@@ -145,10 +149,8 @@ void EPD_DrawLine(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend
     XAddway = Xstart < Xend ? 1 : -1;
     YAddway = Ystart < Yend ? 1 : -1;
     Esp = dx + dy;
-    Dotted_Len = 0;
     for (;;)
     {
-        Dotted_Len++;
         Paint_SetPixel(Xpoint, Ypoint, Color);
         if (2 * Esp >= dy)
         {
@@ -290,15 +292,22 @@ void EPD_ShowChar(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint16_t
         {44, {(const unsigned char*)chivo_mono_4422, 132}} // chivo_mono_4422[][132]
     };
     
-    chr1 = chr - ' ';                                               // Calculate the offset value
-    
     // Get corresponding font data from font map
     auto font_it = font_map.find(size1);
     if (font_it == font_map.end())
     {
         return; // Unsupported font size
     }
-    
+
+    // The bitmap fonts only contain printable ASCII. The Chivo Mono tables
+    // hold 93 glyphs (space .. '|'), the 24px table holds 95 (space .. '~').
+    uint16_t glyph_count = (size1 == 24) ? 95 : 93;
+    if (chr < ' ' || (chr - ' ') >= glyph_count)
+    {
+        return; // Character not present in the font
+    }
+    chr1 = chr - ' ';                                               // Calculate the offset value
+
     const unsigned char* font_data = font_it->second.data;
     uint16_t bytes_per_char = font_it->second.bytes_per_char;
     
@@ -385,5 +394,38 @@ void EPD_ShowPicture(uint16_t x, uint16_t y, uint16_t sizex, uint16_t sizey, con
         }
         j++;
         // delayMicroseconds(10); // delay in microseconds
+    }
+}
+
+/*******************************************************************
+    Function Description: Display a Scaled Picture
+    Interface Description:
+              x        Picture x coordinate parameter
+              y        Picture y coordinate parameter
+              sizex    Picture width to display
+              sizey    Picture height to display
+              BMP[]    Picture bitmap array (1 bpp, MSB first)
+              srcWidth Source picture width
+              srcHeight Source picture height
+              Color    Background color
+    Return Value: None
+    Description: Nearest-neighbour scaling, used to show the 128x128
+                 weather icons at a smaller size.
+*******************************************************************/
+void EPD_ShowPictureScaled(uint16_t x, uint16_t y, uint16_t sizex, uint16_t sizey,
+                           const uint8_t BMP[], uint16_t srcWidth, uint16_t srcHeight,
+                           uint16_t Color)
+{
+    uint16_t srcBytesPerRow = (srcWidth + 7) / 8;
+    for (uint16_t dy = 0; dy < sizey; dy++)
+    {
+        uint16_t sy = (uint32_t)dy * srcHeight / sizey;
+        for (uint16_t dx = 0; dx < sizex; dx++)
+        {
+            uint16_t sx = (uint32_t)dx * srcWidth / sizex;
+            uint8_t data = BMP[(uint32_t)sy * srcBytesPerRow + sx / 8];
+            bool black = (data & (0x80 >> (sx % 8))) != 0;
+            Paint_SetPixel(x + dx, y + dy, black ? !Color : Color);
+        }
     }
 }
