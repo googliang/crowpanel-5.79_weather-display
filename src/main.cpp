@@ -447,7 +447,7 @@ const char* cardinalFromDegrees(int degrees) {
  * 0 degrees = north, 90 = east, ... (direction the wind comes from).
  */
 void drawWindCompass(int centerX, int centerY, int radius, int degrees) {
-  const float DEG_TO_RAD = 3.14159265f / 180.0f;
+//  const float DEG_TO_RAD = 3.14159265f / 180.0f;
 
   EPD_DrawCircle(centerX, centerY, radius, BLACK, false);
 
