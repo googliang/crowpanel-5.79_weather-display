@@ -2,12 +2,15 @@
  * A weather forecast display system
  * using the Elecrow CrowPanel ESP32 E-Paper HMI 5.79-inch Display.
  *
- * Two display modes (toggled by pressing the side button):
- *   - HOURLY : current conditions + 4 forecasts at 3-hour steps
- *              (wakes at the top of each hour)
- *   - DAILY  : 5-day forecast (today + 4 following days) with high/low
- *              temperatures, rain probability and sunrise/sunset
- *              (wakes every INTERVAL_IN_MINUTES minutes)
+ * Three display modes (toggled by pressing the side button):
+ *   - HOURLY  : current conditions + 4 forecasts at 3-hour steps
+ *               (wakes at the top of each hour)
+ *   - DAILY   : 5-day forecast (today + 4 following days) with high/low
+ *               temperatures, rain probability and sunrise/sunset
+ *               (wakes every INTERVAL_IN_MINUTES minutes)
+ *   - CURRENT : current-conditions dashboard with location, clock, big
+ *               temperature, humidity, pressure, sunrise/sunset and a
+ *               wind compass (wakes at the top of each hour)
  *
  * The weather forecast data is obtained using the OpenWeatherMap API.
  */
@@ -31,11 +34,30 @@
  * Stored in RTC RAM so it persists across deep-sleep cycles.
  */
 enum DisplayMode : uint8_t {
-  MODE_HOURLY = 0,  // Current + 3-hour-step hourly forecast
-  MODE_DAILY  = 1   // 5-day daily forecast
+  MODE_HOURLY  = 0,  // Current + 3-hour-step hourly forecast
+  MODE_DAILY   = 1,  // 5-day daily forecast
+  MODE_CURRENT = 2   // Current-conditions dashboard
 };
 
 RTC_DATA_ATTR DisplayMode currentMode = MODE_HOURLY;  ///< Active display mode
+
+/** Returns the next mode in the button-toggle cycle. */
+DisplayMode nextMode(DisplayMode mode) {
+  switch (mode) {
+    case MODE_HOURLY: return MODE_DAILY;
+    case MODE_DAILY:  return MODE_CURRENT;
+    default:          return MODE_HOURLY;
+  }
+}
+
+/** Human readable mode name (for the serial log). */
+const char* displayModeName(DisplayMode mode) {
+  switch (mode) {
+    case MODE_HOURLY:  return "HOURLY";
+    case MODE_DAILY:   return "DAILY";
+    default:           return "CURRENT";
+  }
+}
 
 //=============================================================================
 // Hardware Configuration
@@ -90,6 +112,23 @@ struct ForecastInfo {
   String sunset;          // "HH:MM" local time (daily mode only)
 };
 
+/**
+ * Current conditions shown in the CURRENT dashboard.
+ */
+struct CurrentConditions {
+  int iconNumber = 0;     // Weather icon number
+  String description;     // e.g. "light rain"
+  float temperature = 0;  // Temperature (C or F)
+  float feelsLike = 0;    // Feels-like temperature
+  float humidity = 0;     // Relative humidity (%)
+  float pressure = 0;     // Atmospheric pressure (hPa)
+  float windSpeed = 0;    // Wind speed (m/s or mph)
+  int windDeg = 0;        // Wind direction (meteorological degrees)
+  String sunrise;        // "HH:MM" local time
+  String sunset;         // "HH:MM" local time
+  String location;       // City name derived from the API timezone
+};
+
 //=============================================================================
 // Global Constants
 //=============================================================================
@@ -133,6 +172,9 @@ int httpResponseCode = 0;
 // Array to Store Forecast Data
 ForecastInfo forecasts[FORECAST_COUNT];
 
+// Current conditions (CURRENT mode)
+CurrentConditions currentConditions;
+
 
 //=============================================================================
 // Deep-sleep Functions
@@ -175,8 +217,9 @@ uint64_t microsecondsUntilNextHour() {
  * Always enables EXT0 wakeup on SIDE_BUTTON_PIN (active-low) so the user
  * can switch display modes by pressing the side button at any time.
  *
- * In hourly mode the timer wakes the board at the top of the next hour.
- * In daily mode the timer uses the configured INTERVAL_IN_MINUTES.
+ * In hourly and current mode the timer wakes the board at the top of the
+ * next hour. In daily mode the timer uses the configured
+ * INTERVAL_IN_MINUTES.
  *
  * @param wakeup true if a timer wakeup should also be scheduled
  */
@@ -203,21 +246,48 @@ void enterDeepSleep(bool wakeup) {
 
   if (wakeup) {
     uint64_t sleepUs;
-    if (currentMode == MODE_HOURLY) {
-      sleepUs = microsecondsUntilNextHour();
-      Serial.print("Hourly mode: sleeping for ");
-      Serial.print((unsigned long)(sleepUs / 1000000ULL));
-      Serial.println(" seconds until next hour.");
-    } else {
+    if (currentMode == MODE_DAILY) {
       sleepUs = (uint64_t)INTERVAL_IN_MINUTES * 60ULL * 1000000ULL;
       Serial.print("Daily mode: sleeping for ");
       Serial.print(INTERVAL_IN_MINUTES);
       Serial.println(" minutes.");
+    } else {
+      sleepUs = microsecondsUntilNextHour();
+      Serial.print(displayModeName(currentMode));
+      Serial.print(" mode: sleeping for ");
+      Serial.print((unsigned long)(sleepUs / 1000000ULL));
+      Serial.println(" seconds until next hour.");
     }
     esp_sleep_enable_timer_wakeup(sleepUs);
   }
 
   esp_deep_sleep_start();
+}
+
+//=============================================================================
+// Time Helpers
+//=============================================================================
+
+/** Weekday abbreviations indexed by tm_wday (0 = Sunday). */
+const char* const WEEKDAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+/**
+ * Converts a UTC Unix timestamp to local broken-down time.
+ * The API returns UTC; TIMEZONE_OFFSET is applied manually.
+ */
+struct tm toLocalTime(long unixTime) {
+  time_t localTime = (time_t)unixTime + (time_t)TIMEZONE_OFFSET * 3600;
+  struct tm result;
+  gmtime_r(&localTime, &result);
+  return result;
+}
+
+/**
+ * Formats a UTC Unix timestamp as local "HH:MM".
+ */
+void formatClock(char* out, size_t size, long unixTime) {
+  struct tm timeinfo = toLocalTime(unixTime);
+  snprintf(out, size, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
 }
 
 //=============================================================================
@@ -240,25 +310,27 @@ const int TEMP_FONT_SIZE = 36;       // Font size used for temperatures
  * @param y          Top y coordinate
  * @param temperature Temperature value
  * @param fontSize   Bitmap font size (e.g. 24, 36, 44)
+ * @param scale      Magnification factor (1 = normal)
  * @return Width of the drawn text in pixels
  */
-int drawTemperature(int x, int y, float temperature, int fontSize) {
+int drawTemperature(int x, int y, float temperature, int fontSize, uint8_t scale = 1) {
   char value[8];
   snprintf(value, sizeof(value), "%d", (int)round(temperature));
 
-  int advance  = fontSize / 2;
+  int advance  = (fontSize / 2) * scale;
   int valueWidth = (int)strlen(value) * advance;
 
-  EPD_ShowString(x, y, value, fontSize, BLACK);
+  EPD_ShowStringScaled(x, y, value, fontSize, scale, BLACK);
 
-  int circleX = x + valueWidth + 5;
-  int circleY = y + fontSize / 3;
-  EPD_DrawCircle(circleX, circleY, 2, BLACK, false);
-  EPD_DrawCircle(circleX, circleY, 3, BLACK, false);
+  int circleX = x + valueWidth + 5 * scale;
+  int circleY = y + (fontSize / 3) * scale;
+  EPD_DrawCircle(circleX, circleY, 2 * scale, BLACK, false);
+  EPD_DrawCircle(circleX, circleY, 3 * scale, BLACK, false);
 
-  EPD_ShowString(circleX + 8, y, TEMPERATURE_UNIT == 0 ? "C" : "F", fontSize, BLACK);
+  EPD_ShowStringScaled(circleX + 8 * scale, y, TEMPERATURE_UNIT == 0 ? "C" : "F",
+                       fontSize, scale, BLACK);
 
-  return valueWidth + 8 + advance;
+  return valueWidth + 8 * scale + advance;
 }
 
 /**
@@ -363,9 +435,104 @@ void displayDailyForecast() {
   }
 }
 
+/** Returns the compass point (N, NE, ...) for a meteorological angle. */
+const char* cardinalFromDegrees(int degrees) {
+  static const char* const names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  int normalized = ((degrees % 360) + 360) % 360;
+  return names[(normalized + 22) / 45 % 8];
+}
+
+/**
+ * Draws a compass rose with a needle pointing to the given direction.
+ * 0 degrees = north, 90 = east, ... (direction the wind comes from).
+ */
+void drawWindCompass(int centerX, int centerY, int radius, int degrees) {
+  const float DEG_TO_RAD = 3.14159265f / 180.0f;
+
+  EPD_DrawCircle(centerX, centerY, radius, BLACK, false);
+
+  // Ticks at the 8 principal directions
+  for (int i = 0; i < 8; i++) {
+    float angle = i * 45.0f * DEG_TO_RAD;
+    int inner = radius - 8;
+    int outer = radius - 1;
+    EPD_DrawLine(centerX + (int)(sin(angle) * inner), centerY - (int)(cos(angle) * inner),
+                 centerX + (int)(sin(angle) * outer), centerY - (int)(cos(angle) * outer),
+                 BLACK);
+  }
+
+  // Cardinal labels
+  EPD_ShowString(centerX - 6, centerY - radius + 10, "N", 24, BLACK);
+  EPD_ShowString(centerX - 6, centerY + radius - 26, "S", 24, BLACK);
+  EPD_ShowString(centerX + radius - 20, centerY - 12, "E", 24, BLACK);
+  EPD_ShowString(centerX - radius + 8, centerY - 12, "W", 24, BLACK);
+
+  // Needle
+  float angle = degrees * DEG_TO_RAD;
+  int needleLength = radius - 30;
+  int tipX = centerX + (int)(sin(angle) * needleLength);
+  int tipY = centerY - (int)(cos(angle) * needleLength);
+  EPD_DrawLine(centerX, centerY, tipX, tipY, BLACK);
+  EPD_DrawCircle(tipX, tipY, 4, BLACK, true);
+  EPD_DrawCircle(centerX, centerY, 4, BLACK, true);
+}
+
+/**
+ * Renders the CURRENT dashboard: location/date bar, large clock, current
+ * temperature, weather icon, humidity/pressure, sunrise/sunset and a wind
+ * compass.
+ */
+void displayCurrentConditions() {
+  char buffer[40];
+  const int visibleWidth = 792;
+  struct tm now = toLocalTime((long)time(nullptr));
+
+  // Top bar: location (left) and date (right)
+  EPD_ShowString(16, 6, currentConditions.location.c_str(), 24, BLACK);
+  snprintf(buffer, sizeof(buffer), "%s %d/%d", WEEKDAY_NAMES[now.tm_wday],
+           now.tm_mon + 1, now.tm_mday);
+  EPD_ShowString(visibleWidth - 16 - (int)strlen(buffer) * 12, 6, buffer, 24, BLACK);
+  EPD_DrawLine(8, 34, 783, 34, BLACK);
+
+  // Column separators
+  EPD_DrawLine(252, 42, 252, 264, BLACK);
+  EPD_DrawLine(512, 42, 512, 264, BLACK);
+
+  // Clock (magnified)
+  snprintf(buffer, sizeof(buffer), "%02d:%02d", now.tm_hour, now.tm_min);
+  EPD_ShowStringScaled(16, 50, buffer, 44, 2, BLACK);
+
+  // Current temperature (magnified) and weather description
+  drawTemperature(16, 120, currentConditions.temperature, 44, 2);
+  snprintf(buffer, sizeof(buffer), "%.19s", currentConditions.description.c_str());
+  EPD_ShowString(16, 190, buffer, 24, BLACK);
+
+  // Humidity and pressure
+  snprintf(buffer, sizeof(buffer), "Humidity %d%%", (int)round(currentConditions.humidity));
+  EPD_ShowString(16, 218, buffer, 24, BLACK);
+  snprintf(buffer, sizeof(buffer), "Pressure %d hPa", (int)round(currentConditions.pressure));
+  EPD_ShowString(16, 246, buffer, 24, BLACK);
+
+  // Weather icon
+  EPD_ShowPicture(318, 48, 128, 128, Weather_Num[currentConditions.iconNumber], WHITE);
+
+  // Sunrise / sunset, centered under the icon
+  snprintf(buffer, sizeof(buffer), "Sunrise %s", currentConditions.sunrise.c_str());
+  EPD_ShowString(382 - (int)strlen(buffer) * 6, 196, buffer, 24, BLACK);
+  snprintf(buffer, sizeof(buffer), "Sunset %s", currentConditions.sunset.c_str());
+  EPD_ShowString(382 - (int)strlen(buffer) * 6, 224, buffer, 24, BLACK);
+
+  // Wind compass and speed
+  drawWindCompass(652, 118, 86, currentConditions.windDeg);
+  snprintf(buffer, sizeof(buffer), "Wind %d m/s %s",
+           (int)round(currentConditions.windSpeed),
+           cardinalFromDegrees(currentConditions.windDeg));
+  EPD_ShowString(652 - (int)strlen(buffer) * 6, 232, buffer, 24, BLACK);
+}
+
 /**
  * Displays weather forecast on the E-Paper display.
- * Dispatches to the hourly or daily layout depending on the active mode.
+ * Dispatches to the layout of the active mode.
  */
 void displayWeatherForecast()
 {
@@ -377,10 +544,10 @@ void displayWeatherForecast()
   EPD_Update();
   EPD_Clear_R26A6H();
 
-  if (currentMode == MODE_HOURLY) {
-    displayHourlyForecast();
-  } else {
-    displayDailyForecast();
+  switch (currentMode) {
+    case MODE_HOURLY: displayHourlyForecast(); break;
+    case MODE_DAILY:  displayDailyForecast(); break;
+    default:          displayCurrentConditions(); break;
   }
 
   // Update Display
@@ -388,7 +555,8 @@ void displayWeatherForecast()
   EPD_PartUpdate();
 
   Serial.print("Weather forecast displayed successfully (mode: ");
-  Serial.println(currentMode == MODE_HOURLY ? "HOURLY)" : "DAILY)");
+  Serial.print(displayModeName(currentMode));
+  Serial.println(")");
 }
 
 /**
@@ -585,28 +753,6 @@ int getWeatherIconNum(String OpenWeatherMapIcon) {
   return ICON_CLOUDS;
 }
 
-/** Weekday abbreviations indexed by tm_wday (0 = Sunday). */
-const char* const WEEKDAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-
-/**
- * Converts a UTC Unix timestamp to local broken-down time.
- * The API returns UTC; TIMEZONE_OFFSET is applied manually.
- */
-struct tm toLocalTime(long unixTime) {
-  time_t localTime = (time_t)unixTime + (time_t)TIMEZONE_OFFSET * 3600;
-  struct tm result;
-  gmtime_r(&localTime, &result);
-  return result;
-}
-
-/**
- * Formats a UTC Unix timestamp as local "HH:MM".
- */
-void formatClock(char* out, size_t size, long unixTime) {
-  struct tm timeinfo = toLocalTime(unixTime);
-  snprintf(out, size, "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-}
-
 /**
  * Stores hourly weather information in the forecast array.
  * The label is formatted as "H:MM" local time.
@@ -710,11 +856,64 @@ void printWeatherData() {
 }
 
 /**
+ * Stores the current conditions from the API response.
+ *
+ * @param doc Parsed OpenWeatherMap JSON document
+ */
+void storeCurrentInfo(const JsonDocument& doc) {
+  currentConditions.iconNumber  = getWeatherIconNum(doc["current"]["weather"][0]["icon"].as<String>());
+  currentConditions.description = doc["current"]["weather"][0]["description"].as<String>();
+  currentConditions.temperature = doc["current"]["temp"].as<float>();
+  currentConditions.feelsLike   = doc["current"]["feels_like"].as<float>();
+  currentConditions.humidity    = doc["current"]["humidity"].as<float>();
+  currentConditions.pressure    = doc["current"]["pressure"].as<float>();
+  currentConditions.windSpeed   = doc["current"]["wind_speed"].as<float>();
+  currentConditions.windDeg     = doc["current"]["wind_deg"].as<int>();
+
+  char clock[8];
+  formatClock(clock, sizeof(clock), doc["current"]["sunrise"].as<long>());
+  currentConditions.sunrise = clock;
+  formatClock(clock, sizeof(clock), doc["current"]["sunset"].as<long>());
+  currentConditions.sunset = clock;
+
+  // Derive a readable location from the timezone, e.g. "Asia/Tokyo" -> "Tokyo"
+  String timezone = doc["timezone"].as<String>();
+  const char* city = strrchr(timezone.c_str(), '/');
+  city = city ? city + 1 : timezone.c_str();
+  char location[32];
+  snprintf(location, sizeof(location), "%s", city);
+  for (char* p = location; *p != '\0'; p++) {
+    if (*p == '_') *p = ' ';
+  }
+  currentConditions.location = location;
+}
+
+/**
+ * Prints the current conditions to Serial for debugging
+ */
+void printCurrentConditions() {
+  Serial.println("\n--- Current Conditions ---");
+  Serial.print("Location: "); Serial.println(currentConditions.location);
+  Serial.print("Temperature: "); Serial.print(currentConditions.temperature);
+  Serial.print(TEMPERATURE_UNIT == 0 ? " C" : " F");
+  Serial.print(" (feels like "); Serial.print(currentConditions.feelsLike); Serial.println(")");
+  Serial.print("Humidity: "); Serial.print(currentConditions.humidity); Serial.println("%");
+  Serial.print("Pressure: "); Serial.print(currentConditions.pressure); Serial.println(" hPa");
+  Serial.print("Wind: "); Serial.print(currentConditions.windSpeed); Serial.print(" m/s ");
+  Serial.print(currentConditions.windDeg); Serial.print(" deg (");
+  Serial.print(cardinalFromDegrees(currentConditions.windDeg)); Serial.println(")");
+  Serial.print("Sunrise: "); Serial.print(currentConditions.sunrise);
+  Serial.print(" | Sunset: "); Serial.println(currentConditions.sunset);
+  Serial.print("Description: "); Serial.println(currentConditions.description);
+}
+
+/**
  * Fetches weather forecast data from OpenWeatherMap API or test data.
  *
  * The `exclude` parameter is adjusted per mode:
- *   - HOURLY mode excludes daily data
- *   - DAILY  mode excludes hourly data
+ *   - HOURLY  mode excludes daily data
+ *   - DAILY   mode excludes hourly data
+ *   - CURRENT mode excludes all forecast arrays
  *
  * @param useTestData If true, uses test data instead of API
  * @return JSON string containing weather data, or empty string on failure
@@ -736,10 +935,13 @@ String fetchWeatherData(bool useTestData = TEST_MODE) {
   }
 
   // Build OpenWeatherMap API Request URL
-  // Exclude the data array that is NOT needed for the current mode
-  const char* excludeParam = (currentMode == MODE_HOURLY)
-    ? "minutely,daily,alerts"
-    : "minutely,hourly,alerts";
+  // Exclude the data arrays that are NOT needed for the current mode
+  const char* excludeParam;
+  switch (currentMode) {
+    case MODE_HOURLY:  excludeParam = "minutely,daily,alerts"; break;
+    case MODE_DAILY:   excludeParam = "minutely,hourly,alerts"; break;
+    default:           excludeParam = "minutely,hourly,daily,alerts"; break;
+  }
 
   String url = "http://api.openweathermap.org";
   url += "/data/3.0/onecall";
@@ -749,7 +951,7 @@ String fetchWeatherData(bool useTestData = TEST_MODE) {
   url += "&appid=" + (String) OPENWEATHERMAP_API_KEY;
 
   Serial.print("Fetching weather forecast data (mode: ");
-  Serial.print(currentMode == MODE_HOURLY ? "HOURLY" : "DAILY");
+  Serial.print(displayModeName(currentMode));
   Serial.println(") from OpenWeatherMap...");
 
   // Send HTTP Request and Get Response
@@ -930,16 +1132,40 @@ bool analyzeDailyWeatherData(const String& jsonData) {
 }
 
 /**
+ * Analyzes current-conditions JSON and stores it for the CURRENT view.
+ *
+ * @param jsonData JSON string containing weather data
+ * @return true if analysis was successful, false otherwise
+ */
+bool analyzeCurrentWeatherData(const String& jsonData) {
+  JsonDocument doc;
+  DeserializationError error = deserializeJson(doc, jsonData);
+
+  if (error != DeserializationError::Ok) {
+    Serial.print("JSON parsing failed! Error: ");
+    Serial.println(error.c_str());
+    String errorMsg = "JSON parsing failed! Error: " + String(error.c_str());
+    displayErrorMessage(errorMsg.c_str());
+    return false;
+  }
+
+  storeCurrentInfo(doc);
+  printCurrentConditions();
+  Serial.println("Current weather data analyzed successfully");
+  return true;
+}
+
+/**
  * Dispatches JSON parsing to the correct analyzer for the active mode.
  *
  * @param jsonData JSON string containing weather data
  * @return true if analysis was successful, false otherwise
  */
 bool analyzeWeatherData(const String& jsonData) {
-  if (currentMode == MODE_HOURLY) {
-    return analyzeHourlyWeatherData(jsonData);
-  } else {
-    return analyzeDailyWeatherData(jsonData);
+  switch (currentMode) {
+    case MODE_HOURLY: return analyzeHourlyWeatherData(jsonData);
+    case MODE_DAILY:  return analyzeDailyWeatherData(jsonData);
+    default:          return analyzeCurrentWeatherData(jsonData);
   }
 }
 
@@ -972,7 +1198,7 @@ bool fetchAndAnalyzeWeatherData() {
  * Function to Perform Initialization
  *
  * On every boot the wakeup cause is checked:
- *   - EXT0 (button press): toggle the display mode, then proceed normally.
+ *   - EXT0 (button press): cycle to the next display mode, then proceed.
  *   - Timer or first power-on:  use the current (persisted) mode.
  */
 void setup() {
@@ -983,16 +1209,16 @@ void setup() {
   // Configure the side button pin
   pinMode(SIDE_BUTTON_PIN, INPUT_PULLUP);
 
-  // Check wakeup cause and toggle mode when the button was pressed
+  // Check wakeup cause and cycle the mode when the button was pressed
   esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
   if (wakeupCause == ESP_SLEEP_WAKEUP_EXT0) {
-    // Button wakeup: flip the mode
-    currentMode = (currentMode == MODE_HOURLY) ? MODE_DAILY : MODE_HOURLY;
+    // Button wakeup: move to the next mode (HOURLY -> DAILY -> CURRENT -> ...)
+    currentMode = nextMode(currentMode);
     Serial.print("Button pressed – switching to mode: ");
-    Serial.println(currentMode == MODE_HOURLY ? "HOURLY" : "DAILY");
+    Serial.println(displayModeName(currentMode));
   } else {
     Serial.print("Timer/power-on wakeup – current mode: ");
-    Serial.println(currentMode == MODE_HOURLY ? "HOURLY" : "DAILY");
+    Serial.println(displayModeName(currentMode));
   }
 
   // Set E-Paper Display Power Pin
@@ -1024,7 +1250,7 @@ void setup() {
   // Display Weather Forecast
   displayWeatherForecast();
 
-  // Enter Deep-Sleep Mode (timer aligned to next hour in HOURLY mode)
+  // Enter Deep-Sleep Mode (hourly/current: next hour, daily: configured interval)
   enterDeepSleep(true);
 }
 

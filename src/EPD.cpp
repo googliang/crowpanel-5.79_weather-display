@@ -265,33 +265,33 @@ void EPD_DrawCircle(uint16_t X_Center, uint16_t Y_Center, uint16_t Radius, uint1
     }
 }
 
-/*******************************************************************
-    Function Description: Display Single Character
-    Interface Description:
-              x      Character x coordinate parameter
-              y      Character y coordinate parameter
-              chr    Character to display
-              size1  Character font size
-              Color  Pixel color parameter
-    Return Value: None
-*******************************************************************/
-void EPD_ShowChar(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint16_t color)
+namespace
 {
-    uint16_t i, m, temp, chr1;
-    uint16_t x0, y0;
-    x0 = x, y0 = y;
-    
-    // Mapping of font size to font data and bytes per character
-    struct FontInfo {
-        const unsigned char* data;
-        uint16_t bytes_per_char;
-    };
-    static std::map<uint16_t, FontInfo> font_map = {
+// Mapping of font size to font data and bytes per character
+struct FontInfo
+{
+    const unsigned char* data;
+    uint16_t bytes_per_char;
+};
+
+const std::map<uint16_t, FontInfo>& fontMap()
+{
+    static const std::map<uint16_t, FontInfo> font_map = {
         {24, {(const unsigned char*)ascii_2412, 36}},      // ascii_2412[][36]
         {36, {(const unsigned char*)chivo_mono_3618, 96}}, // chivo_mono_3618[][96]
         {44, {(const unsigned char*)chivo_mono_4422, 132}} // chivo_mono_4422[][132]
     };
-    
+    return font_map;
+}
+
+/**
+ * Draws one character. Every font pixel is drawn as a scale x scale block,
+ * so text can be magnified without additional font data.
+ */
+void DrawCharBitmap(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint16_t color, uint8_t scale)
+{
+    const std::map<uint16_t, FontInfo>& font_map = fontMap();
+
     // Get corresponding font data from font map
     auto font_it = font_map.find(size1);
     if (font_it == font_map.end())
@@ -306,33 +306,70 @@ void EPD_ShowChar(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint16_t
     {
         return; // Character not present in the font
     }
-    chr1 = chr - ' ';                                               // Calculate the offset value
 
     const unsigned char* font_data = font_it->second.data;
     uint16_t bytes_per_char = font_it->second.bytes_per_char;
-    
-    for (i = 0; i < bytes_per_char; i++)
+    uint16_t chr1 = chr - ' ';
+    uint16_t width = size1 / 2;
+
+    for (uint16_t i = 0; i < bytes_per_char; i++)
     {
         // Get character byte from font data
-        temp = font_data[chr1 * bytes_per_char + i];
-        
-        for (m = 0; m < 8; m++)
+        uint8_t temp = font_data[chr1 * bytes_per_char + i];
+        uint16_t column = i % width;
+        uint16_t row = (i / width) * 8;
+
+        for (uint8_t m = 0; m < 8; m++)
         {
-            if (temp & 0x01)
-                Paint_SetPixel(x, y, color);
-            else
-                Paint_SetPixel(x, y, !color);
+            uint16_t pixelColor = (temp & 0x01) ? color : !color;
+            for (uint8_t dy = 0; dy < scale; dy++)
+            {
+                for (uint8_t dx = 0; dx < scale; dx++)
+                {
+                    Paint_SetPixel(x + column * scale + dx,
+                                   y + (row + m) * scale + dy,
+                                   pixelColor);
+                }
+            }
             temp >>= 1;
-            y++;
         }
-        x++;
-        if ((size1 != 8) && ((x - x0) == size1 / 2))
-        {
-            x = x0;
-            y0 = y0 + 8;
-        }
-        y = y0;
     }
+}
+} // namespace
+
+/*******************************************************************
+    Function Description: Display Single Character
+    Interface Description:
+              x      Character x coordinate parameter
+              y      Character y coordinate parameter
+              chr    Character to display
+              size1  Character font size
+              Color  Pixel color parameter
+    Return Value: None
+*******************************************************************/
+void EPD_ShowChar(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint16_t color)
+{
+    DrawCharBitmap(x, y, chr, size1, color, 1);
+}
+
+/*******************************************************************
+    Function Description: Display Single Character Magnified
+    Interface Description:
+              x      Character x coordinate parameter
+              y      Character y coordinate parameter
+              chr    Character to display
+              size1  Character font size
+              scale  Magnification factor (1 = normal)
+              Color  Pixel color parameter
+    Return Value: None
+*******************************************************************/
+void EPD_ShowCharScaled(uint16_t x, uint16_t y, uint16_t chr, uint16_t size1, uint8_t scale, uint16_t color)
+{
+    if (scale == 0)
+    {
+        scale = 1;
+    }
+    DrawCharBitmap(x, y, chr, size1, color, scale);
 }
 
 /*******************************************************************
@@ -352,6 +389,31 @@ void EPD_ShowString(uint16_t x, uint16_t y, const char *chr, uint16_t size1, uin
         EPD_ShowChar(x, y, *chr, size1, color);
         chr++;
         x += size1 / 2;
+    }
+}
+
+/*******************************************************************
+    Function Description: Display Magnified String
+    Interface Description:
+              x      String x coordinate parameter
+              y      String y coordinate parameter
+              *chr   String to display
+              size1  Display string font size
+              scale  Magnification factor (1 = normal)
+              Color  Pixel color parameter
+    Return Value: None
+*******************************************************************/
+void EPD_ShowStringScaled(uint16_t x, uint16_t y, const char *chr, uint16_t size1, uint8_t scale, uint16_t color)
+{
+    if (scale == 0)
+    {
+        scale = 1;
+    }
+    while (*chr != '\0')
+    {
+        EPD_ShowCharScaled(x, y, *chr, size1, scale, color);
+        chr++;
+        x += (size1 / 2) * scale;
     }
 }
 
